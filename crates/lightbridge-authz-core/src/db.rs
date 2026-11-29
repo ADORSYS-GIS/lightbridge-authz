@@ -29,6 +29,27 @@ impl DbPool {
         .await
     }
 
+    /// Like [`Self::new`], but every connection the pool opens runs with a server-side
+    /// `statement_timeout`, so a runaway query is cancelled by Postgres itself instead of
+    /// outliving the caller that abandoned it. Meant for a service's request pool only: a
+    /// background job that legitimately runs for minutes (a `REFRESH MATERIALIZED VIEW
+    /// CONCURRENTLY`) must use a pool built without it. The bound is applied per connection
+    /// (`after_connect`), never on the URL or the role, because those are shared with such jobs.
+    pub async fn new_with_statement_timeout(
+        database: &Database,
+        statement_timeout: Duration,
+    ) -> Result<Self> {
+        Self::connect_with_retry(
+            database,
+            30,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Some(statement_timeout),
+        )
+        .await
+    }
+
     /// Connect with explicit retry bounds so tests can exercise the failure path
     /// without paying the production backoff (30 attempts, up to 5s each) or the
     /// 30s `acquire_timeout` against an unreachable host.
@@ -39,11 +60,33 @@ impl DbPool {
         max_backoff: Duration,
         acquire_timeout: Duration,
     ) -> Result<Self> {
+        Self::connect_with_retry(
+            database,
+            max_attempts,
+            base_backoff,
+            max_backoff,
+            acquire_timeout,
+            None,
+        )
+        .await
+    }
+
+    async fn connect_with_retry(
+        database: &Database,
+        max_attempts: u32,
+        base_backoff: Duration,
+        max_backoff: Duration,
+        acquire_timeout: Duration,
+        statement_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let max_size = database.pool_size.unwrap_or(10);
-        let options = PgPoolOptions::new()
+        let mut options = PgPoolOptions::new()
             .max_connections(max_size)
             .min_connections(5)
             .acquire_timeout(acquire_timeout);
+        if let Some(timeout) = statement_timeout {
+            options = with_statement_timeout(options, timeout);
+        }
 
         let mut attempt: u32 = 0;
         loop {
@@ -92,6 +135,23 @@ pub async fn is_database_ready(pool: &dyn DbPoolTrait) -> bool {
             .await,
         Ok(1)
     )
+}
+
+/// Makes every connection of a pool run with `statement_timeout = timeout` (whole milliseconds,
+/// at least 1 -- `0` would DISABLE the bound in Postgres). `set_config` with a bind parameter, not
+/// string interpolation, so the value can never be spliced into SQL.
+pub fn with_statement_timeout(options: PgPoolOptions, timeout: Duration) -> PgPoolOptions {
+    let millis = timeout.as_millis().max(1).to_string();
+    options.after_connect(move |conn, _meta| {
+        let millis = millis.clone();
+        Box::pin(async move {
+            sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                .bind(millis)
+                .execute(conn)
+                .await?;
+            Ok(())
+        })
+    })
 }
 
 #[cfg(test)]

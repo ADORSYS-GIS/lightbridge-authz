@@ -184,7 +184,7 @@ pub async fn start_usage_server(
     retention: &RetentionConfig,
     aggregate_refresh: &AggregateRefreshConfig,
 ) -> Result<()> {
-    let pool: Arc<dyn DbPoolTrait> = Arc::new(DbPool::new(database).await?);
+    let pool: Arc<dyn DbPoolTrait> = Arc::new(build_request_pool(database).await?);
 
     // Assert deploy sequencing: the rollup schema (migration 20260903000004) must exist before we
     // serve traffic. Since SQLx handles queries dynamically, failing here prevents obscure runtime
@@ -286,6 +286,21 @@ pub async fn start_usage_server(
     Ok(())
 }
 
+/// Server-side `statement_timeout` for the request pool (the ingest and mTLS query listeners).
+///
+/// Callers give up on a usage query at ~300 s, but without a server-side bound Postgres keeps
+/// running the abandoned statement (and its parallel workers) to completion, which starves the
+/// next request on a CPU-capped database. 60 s is far above a healthy dashboard query and far
+/// below the caller's patience. It is set per connection on the REQUEST pool only: the same
+/// `database.url` feeds [`build_background_pool`], whose `REFRESH MATERIALIZED VIEW CONCURRENTLY`
+/// can legitimately take minutes, so it must never ride the URL or the role.
+pub const REQUEST_STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Builds the request pool (shared by both listeners) with [`REQUEST_STATEMENT_TIMEOUT`] applied.
+pub async fn build_request_pool(database: &Database) -> Result<DbPool> {
+    DbPool::new_with_statement_timeout(database, REQUEST_STATEMENT_TIMEOUT).await
+}
+
 /// Builds a small, dedicated connection pool for a background job (retention, aggregate-refresh).
 ///
 /// This is deliberately NOT a shallow clone of the shared request pool: a background job holds a
@@ -295,7 +310,7 @@ pub async fn start_usage_server(
 /// 2 keeps the job from contending with request traffic while still being small. `connect_lazy`
 /// defers the actual dial until first use -- the shared pool has already verified connectivity at
 /// startup, so a lazy background pool adds no startup ordering dependency.
-fn build_background_pool(database: &Database) -> Result<sqlx::PgPool> {
+pub fn build_background_pool(database: &Database) -> Result<sqlx::PgPool> {
     PgPoolOptions::new()
         .max_connections(2)
         .min_connections(1)

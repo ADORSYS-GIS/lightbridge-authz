@@ -262,6 +262,45 @@ allow-list of skips silently starts leaking the next argument somebody adds.
 
 ---
 
+## Bounding abandoned queries (2026-11-28)
+
+Callers abandon a usage query at ~300 s, but without a server-side bound Postgres kept running the
+abandoned statement and its parallel workers to completion, which starved the next request on a
+CPU-capped database. The request pool (ingest and mTLS query listeners) now sets
+`statement_timeout = 60s` on every connection (`REQUEST_STATEMENT_TIMEOUT`,
+`crates/lightbridge-authz-usage/src/lib.rs`, applied by `DbPool::new_with_statement_timeout`). It is
+set per connection, never on `database.url` or the role: the same URL feeds the background pool
+(`build_background_pool`), whose `REFRESH MATERIALIZED VIEW CONCURRENTLY` can legitimately take
+minutes. Guarded by `tests/statement_timeout_it_tests.rs`.
+
+```mermaid
+sequenceDiagram
+    participant C as caller (console / gateway)
+    participant U as usage request pool
+    participant P as Postgres (lightbridge-main-db)
+    participant B as background pool
+    C->>U: usage query
+    U->>P: SET statement_timeout = 60s (once per connection, after_connect)
+    U->>P: query_usage
+    alt finishes inside 60 s
+        P-->>U: rows
+        U-->>C: 200
+    else still running at 60 s
+        P-->>U: ERROR 57014 query_canceled (workers stop)
+        U-->>C: 5xx, well before the caller's ~300 s give-up
+    end
+    B->>P: REFRESH MATERIALIZED VIEW CONCURRENTLY (no statement_timeout, may take minutes)
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Running: statement starts
+    Running --> Done: finishes within 60 s (request pool)
+    Running --> Cancelled: 60 s elapsed, SQLSTATE 57014
+    Running --> Done: background pool, any duration
+    Cancelled --> Running: unreachable, no automatic retry
+```
+
 ## Re-measuring, safely
 
 Prerequisite: read [`docs/runbooks/release-and-rollout.md`](./runbooks/release-and-rollout.md) for
