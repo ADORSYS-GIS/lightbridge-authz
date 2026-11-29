@@ -262,6 +262,17 @@ allow-list of skips silently starts leaking the next argument somebody adds.
 
 ---
 
+## Bounding abandoned queries (2026-11-28)
+
+Callers abandon a usage query at ~300 s, but without a server-side bound Postgres kept running the
+abandoned statement and its parallel workers to completion, which starved the next request on a
+CPU-capped database. The request pool (ingest and mTLS query listeners) now sets
+`statement_timeout = 60s` on every connection (`REQUEST_STATEMENT_TIMEOUT`,
+`crates/lightbridge-authz-usage/src/lib.rs`, applied by `DbPool::new_with_statement_timeout`). It is
+set per connection, never on `database.url` or the role: the same URL feeds the background pool
+(`build_background_pool`), whose `REFRESH MATERIALIZED VIEW CONCURRENTLY` can legitimately take
+minutes. Guarded by `tests/statement_timeout_it_tests.rs`.
+
 ## Re-measuring, safely
 
 Prerequisite: read [`docs/runbooks/release-and-rollout.md`](./runbooks/release-and-rollout.md) for
